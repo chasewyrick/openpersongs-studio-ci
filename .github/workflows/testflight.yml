@@ -1,0 +1,184 @@
+name: Upload OpenPersonGS to TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: "Build number override (defaults to the workflow run number)"
+        required: false
+        default: ""
+      export_ipa_only:
+        description: "Only export a signed IPA artifact (skip the App Store Connect upload)"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upload:
+    name: Archive and upload OpenPersonGS to App Store Connect
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+      PAYLOAD_KEY: ${{ secrets.PAYLOAD_KEY }}
+      BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+      EXPORT_ONLY: ${{ inputs.export_ipa_only }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check secrets
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8_BASE64 PAYLOAD_KEY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Repository secret $name is not set."
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Decrypt and extract build payload
+        run: |
+          set -euo pipefail
+          node decrypt.mjs
+          tar -xzf payload.tar.gz
+          rm -f payload.tar.gz
+          test -f src/main.js
+          test -f build.mjs
+          test -f ios/App/App.xcodeproj/project.pbxproj
+
+      - name: Install JS dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build web app and sync Capacitor iOS
+        run: npm run ios:sync
+
+      - name: Show Xcode and Node versions
+        run: |
+          xcodebuild -version
+          node --version
+          test -f ios/App/App/public/index.html
+          test -f dist/assets/app.js
+
+      - name: Install App Store Connect API key
+        run: |
+          set -euo pipefail
+          key_dir="$RUNNER_TEMP/appstoreconnect"
+          mkdir -p "$key_dir"
+          key_path="$key_dir/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8_BASE64" | openssl base64 -d -A -out "$key_path"
+          chmod 600 "$key_path"
+          echo "ASC_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+          echo "Installed App Store Connect key ${ASC_KEY_ID}."
+
+      - name: Archive OpenPersonGS for App Store distribution
+        run: |
+          set -o pipefail
+          build_number="${BUILD_NUMBER_INPUT:-${GITHUB_RUN_NUMBER}}"
+          echo "Archiving OpenPersonGS build ${build_number}"
+          xcodebuild archive \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/OpenPersonGS.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            PRODUCT_BUNDLE_IDENTIFIER=com.openpersongs.studio \
+            CURRENT_PROJECT_VERSION="$build_number" \
+            MARKETING_VERSION="0.3.0"
+
+      - name: Export and upload to App Store Connect
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/export" "$RUNNER_TEMP/ipa-out"
+          if [ "${EXPORT_ONLY:-false}" = "true" ]; then
+            destination="export"
+            echo "Export-only run: producing a signed IPA artifact and skipping the App Store Connect upload."
+          else
+            destination="upload"
+            echo "Exporting with destination=upload (App Store Connect / TestFlight)."
+          fi
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>__DESTINATION__</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>__APPLE_TEAM_ID__</string>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          PLIST
+          sed -i '' "s/__APPLE_TEAM_ID__/${APPLE_TEAM_ID}/; s/__DESTINATION__/${destination}/" "$RUNNER_TEMP/ExportOptions.plist"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/OpenPersonGS.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          if [ "$destination" = "export" ]; then
+            build_number="${BUILD_NUMBER_INPUT:-${GITHUB_RUN_NUMBER}}"
+            count=0
+            for f in "$RUNNER_TEMP/export"/*.ipa; do
+              if [ -f "$f" ]; then
+                cp "$f" "$RUNNER_TEMP/ipa-out/OpenPersonGS-0.3.0-build${build_number}.ipa"
+                count=$((count + 1))
+              fi
+            done
+            if [ "$count" -eq 0 ]; then
+              echo "::error::No IPA was produced by xcodebuild -exportArchive."
+              exit 1
+            fi
+            ls -lh "$RUNNER_TEMP/ipa-out"
+          fi
+
+      - name: Upload signed IPA artifact
+        if: ${{ inputs.export_ipa_only }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenPersonGS-ipa
+          path: ${{ runner.temp }}/ipa-out/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Done
+        run: |
+          if [ "${EXPORT_ONLY:-false}" = "true" ]; then
+            echo "Signed IPA exported and attached as the OpenPersonGS-ipa workflow artifact."
+          else
+            echo "Build uploaded to App Store Connect."
+            echo "Apple usually finishes processing in 5-15 minutes; then the build appears in TestFlight."
+          fi
